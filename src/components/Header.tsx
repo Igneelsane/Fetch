@@ -17,7 +17,7 @@ export default function Header() {
           </Link>
         </div>
 
-        <div className="flex-1 max-w-xs px-2">
+        <div className="min-w-[130px] flex-1 max-w-xs px-1 sm:px-2">
           <StockSearch />
         </div>
 

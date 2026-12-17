@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { getOverview, getRecentAlerts } from "@/lib/market";
+import { getOverview, getRecentAlerts, getWatchlistExtras } from "@/lib/market";
 import { readSessionId } from "@/lib/session";
 import { getWatchlist } from "@/lib/watchlist";
 import { relTime } from "@/lib/format";
@@ -12,8 +12,6 @@ import { SentimentGlyph } from "@/components/SentimentTag";
 
 export const dynamic = "force-dynamic";
 
-const STALE_MS = 35 * 60 * 1000;
-
 export default async function Home() {
   const [rows, alerts, sessionId] = await Promise.all([
     getOverview(),
@@ -21,10 +19,9 @@ export default async function Home() {
     readSessionId(),
   ]);
   const watchlist = sessionId ? await getWatchlist(sessionId) : [];
+  const watchlistExtras = watchlist.length ? await getWatchlistExtras(watchlist) : [];
 
-  const stale = rows.some(
-    (r) => !r.quoteFetchedAt || Date.now() - new Date(r.quoteFetchedAt).getTime() > STALE_MS,
-  );
+  const stale = rows.some((r) => r.stale);
 
   const scored = rows.filter((r) => r.sentiment != null);
   const bullish = scored.filter((r) => r.sentiment!.label === "bullish").length;
@@ -118,7 +115,7 @@ export default async function Home() {
               <AlertsPanel alerts={alerts} />
             </div>
 
-            <WatchlistCard initialSymbols={watchlist} rows={rows} />
+            <WatchlistCard initialSymbols={watchlist} rows={[...rows, ...watchlistExtras]} />
 
             <div className="border border-mist p-4">
               <p className="font-mono text-[10px] font-semibold uppercase tracking-[0.22em]">

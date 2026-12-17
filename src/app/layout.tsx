@@ -31,8 +31,8 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
-    <html lang="en" className={`${spaceGrotesk.variable} ${plexMono.variable} overflow-x-hidden max-w-full`}>
-      <body className="flex min-h-screen max-w-full flex-col overflow-x-hidden bg-paper font-sans text-ink">
+    <html lang="en" className={`${spaceGrotesk.variable} ${plexMono.variable} overflow-x-clip max-w-full`}>
+      <body className="flex min-h-screen max-w-full flex-col overflow-x-clip bg-paper font-sans text-ink">
         <Header />
         <main className="flex-1 min-w-0 max-w-full">
           <TransitionShell>{children}</TransitionShell>

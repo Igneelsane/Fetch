@@ -46,10 +46,12 @@ export function getStock(rawSymbol: string): CuratedStock | undefined {
   if (!rawSymbol) return undefined;
   const target = rawSymbol.toUpperCase();
   return CURATED_STOCKS.find(
-    (s) => s.symbol === target || s.aliases?.includes(target),
+    (s) => s.symbol === target || s.ticker === target || s.aliases?.includes(target),
   );
 }
 
 export function isSupportedSymbol(rawSymbol: string): boolean {
-  return getStock(rawSymbol) !== undefined;
+  if (!rawSymbol) return false;
+  const target = rawSymbol.toUpperCase();
+  return getStock(target) !== undefined || /^[A-Z0-9&\-]{1,20}\.(NS|BO)$/.test(target);
 }

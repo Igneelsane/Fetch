@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, lt, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import { db } from "@/db";
 import {
   alertEvents,
@@ -9,10 +9,15 @@ import {
   sentimentSnapshots,
 } from "@/db/schema";
 import { CURATED_STOCKS, getStock, CuratedStock } from "@/lib/stocks";
+import { POPULAR_NSE_STOCKS } from "@/lib/popular-stocks";
 import { fetchYahooDaily, ProviderError } from "@/lib/providers/yahoo";
-import { fetchGoogleNews } from "@/lib/providers/news";
+import {
+  fetchGoogleNews,
+  isBlockedNewsSource,
+  normalizeHeadlineKey,
+} from "@/lib/providers/news";
 import { istDayKey } from "@/lib/format";
-import { SHIFT_ALERT_THRESHOLD, labelFor } from "@/lib/sentiment";
+import { SHIFT_ALERT_THRESHOLD, labelFor, scoreText } from "@/lib/sentiment";
 import { log } from "@/lib/logger";
 
 /**
@@ -75,6 +80,104 @@ export async function getDiag(symbol: string): Promise<StockDiag | null> {
   return getMeta<StockDiag>(`diag:${symbol}`);
 }
 
+const DATA_FIX_KEY = "migration:v2_sentiment_and_quotes";
+let dataFixDone = false;
+let dataFixPromise: Promise<void> | null = null;
+
+/**
+ * One-time idempotent repair for rows stored before the bearish-lexicon sign
+ * fix, news deduplication, and Yahoo previousClose fix.
+ */
+async function ensureDataFixes(): Promise<void> {
+  if (dataFixDone) return;
+  if (!dataFixPromise) {
+    dataFixPromise = runDataFixesOnce().catch((e) => {
+      log.error("migration", "v2 data fix failed", {
+        error: e instanceof Error ? e.message : String(e),
+      });
+      dataFixPromise = null;
+    });
+  }
+  await dataFixPromise;
+}
+
+async function runDataFixesOnce(): Promise<void> {
+  const existing = await getMeta<{ appliedAt: string }>(DATA_FIX_KEY);
+  if (existing) {
+    dataFixDone = true;
+    return;
+  }
+
+  const allNews = await db
+    .select({
+      id: newsItems.id,
+      symbol: newsItems.symbol,
+      title: newsItems.title,
+      source: newsItems.source,
+      url: newsItems.url,
+      sentimentScore: newsItems.sentimentScore,
+      sentimentLabel: newsItems.sentimentLabel,
+    })
+    .from(newsItems)
+    .orderBy(desc(newsItems.publishedAt));
+
+  const seenBySymbol = new Set<string>();
+  const deleteIds: number[] = [];
+  const updates: Array<{ id: number; score: number; label: string }> = [];
+  const affectedSymbols = new Set<string>();
+
+  for (const row of allNews) {
+    affectedSymbols.add(row.symbol);
+    const titleKey = normalizeHeadlineKey(row.title);
+    const dedupKey = `${row.symbol}:${titleKey}`;
+    if (isBlockedNewsSource(row.source, row.url) || !titleKey || seenBySymbol.has(dedupKey)) {
+      deleteIds.push(row.id);
+      continue;
+    }
+    seenBySymbol.add(dedupKey);
+    const newScore = scoreText(row.title);
+    const newLabel = labelFor(newScore);
+    if (Math.abs(newScore - row.sentimentScore) > 1e-6 || newLabel !== row.sentimentLabel) {
+      updates.push({ id: row.id, score: newScore, label: newLabel });
+    }
+  }
+
+  for (let i = 0; i < deleteIds.length; i += 200) {
+    await db.delete(newsItems).where(inArray(newsItems.id, deleteIds.slice(i, i + 200)));
+  }
+
+  for (let i = 0; i < updates.length; i += 25) {
+    await Promise.all(
+      updates.slice(i, i + 25).map((u) =>
+        db
+          .update(newsItems)
+          .set({ sentimentScore: u.score, sentimentLabel: u.label })
+          .where(eq(newsItems.id, u.id)),
+      ),
+    );
+  }
+
+  // Rebuild snapshots and alerts cleanly from repaired news items
+  await db.delete(sentimentSnapshots);
+  await db.delete(alertEvents);
+  await db.delete(meta).where(sql`${meta.key} LIKE 'alert:last:%'`);
+
+  for (const sym of affectedSymbols) {
+    await recomputeSnapshots(sym);
+    await detectShift(sym);
+  }
+
+  // Expire refresh cooldowns so Yahoo quotes immediately refresh with true 1D delta
+  await db.delete(meta).where(sql`${meta.key} LIKE 'cooldown:%'`);
+
+  await setMeta(DATA_FIX_KEY, {
+    appliedAt: new Date().toISOString(),
+    deletedNews: deleteIds.length,
+    rescoredNews: updates.length,
+  });
+  dataFixDone = true;
+}
+
 /* ---------------------------------- refresh ---------------------------------- */
 
 export interface RefreshResult {
@@ -97,18 +200,37 @@ export async function resolveStockDynamic(rawSymbol: string): Promise<CuratedSto
 
   // Check if we've resolved and cached this dynamic stock before
   const cached = await getMeta<CuratedStock>(`resolved_stock:${target}`);
-  if (cached) return cached;
+  if (cached) {
+    if (cached.name.trim() === cached.ticker) {
+      const pop = POPULAR_NSE_STOCKS.find((p) => p.symbol === target);
+      if (pop) {
+        const enriched: CuratedStock = {
+          ...cached,
+          name: `${pop.name}${target.endsWith(".BO") ? " (BSE)" : ""}`,
+          newsQuery: `"${pop.name}" OR "${cached.ticker} India"`,
+        };
+        await setMeta(`resolved_stock:${target}`, enriched);
+        return enriched;
+      }
+    }
+    return cached;
+  }
 
   // Verify the symbol actually exists on Yahoo Finance and get its real name
   try {
     const { quote } = await fetchYahooDaily(target, "5d");
     const ticker = target.replace(/\.(NS|BO)$/, "");
-    const name = quote.longName || quote.shortName || ticker;
+    const pop = POPULAR_NSE_STOCKS.find((p) => p.symbol === target);
+    const name =
+      (quote.longName && quote.longName !== ticker ? quote.longName : undefined) ||
+      (quote.shortName && quote.shortName !== ticker ? quote.shortName : undefined) ||
+      pop?.name ||
+      ticker;
 
     const resolved: CuratedStock = {
       symbol: target,
       ticker,
-      name: `${name} ${target.endsWith(".BO") ? "(BSE)" : ""}`,
+      name: `${name}${target.endsWith(".BO") ? " (BSE)" : ""}`,
       shortName: ticker,
       sector: target.endsWith(".BO") ? "BSE" : "NSE",
       newsQuery: `"${name}" OR "${ticker} India"`,
@@ -138,10 +260,15 @@ export async function refreshStock(
     return { symbol, refreshed: false, reason: "cooldown", errors: [] };
   }
 
-  // 1) Real prices (Yahoo Finance chart API)
+  // 1 & 2) Fetch prices and headlines in parallel to keep serverless latency low
+  const [yahooRes, newsRes] = await Promise.allSettled([
+    fetchYahooDaily(symbol, "3mo"),
+    fetchGoogleNews(stock),
+  ]);
+
   let barsStored = 0;
-  try {
-    const { bars, quote } = await fetchYahooDaily(symbol, "3mo");
+  if (yahooRes.status === "fulfilled") {
+    const { bars, quote } = yahooRes.value;
     await db
       .insert(quoteCache)
       .values({
@@ -195,37 +322,52 @@ export async function refreshStock(
       barsStored = bars.length;
     }
     providers.yahoo = { status: "ok" };
-  } catch (e) {
+  } else {
+    const e = yahooRes.reason;
     const msg = e instanceof ProviderError ? e.message : "unexpected error";
     providers.yahoo = { status: "error", detail: msg };
     errors.push(`prices: ${msg}`);
   }
 
-  // 2) Real headlines (Google News RSS)
   let newsStored = 0;
-  try {
-    const items = await fetchGoogleNews(stock);
+  if (newsRes.status === "fulfilled") {
+    const items = newsRes.value;
     if (items.length) {
-      await db
-        .insert(newsItems)
-        .values(
-          items.map((it) => ({
-            symbol,
-            title: it.title,
-            url: it.url,
-            source: it.source,
-            excerpt: it.excerpt,
-            publishedAt: it.publishedAt,
-            provider: it.provider,
-            sentimentScore: it.score,
-            sentimentLabel: it.label,
-          })),
-        )
-        .onConflictDoNothing({ target: newsItems.url });
-      newsStored += items.length;
+      const recentCutoff = new Date(now - 16 * 86400000);
+      const existingRows = await db
+        .select({ title: newsItems.title })
+        .from(newsItems)
+        .where(and(eq(newsItems.symbol, symbol), gte(newsItems.publishedAt, recentCutoff)));
+      const existingKeys = new Set(existingRows.map((r) => normalizeHeadlineKey(r.title)));
+      const freshItems = items.filter((it) => {
+        const key = normalizeHeadlineKey(it.title);
+        if (!key || existingKeys.has(key)) return false;
+        existingKeys.add(key);
+        return true;
+      });
+      if (freshItems.length) {
+        await db
+          .insert(newsItems)
+          .values(
+            freshItems.map((it) => ({
+              symbol,
+              title: it.title,
+              url: it.url,
+              source: it.source,
+              excerpt: it.excerpt,
+              publishedAt: it.publishedAt,
+              provider: it.provider,
+              sentimentScore: it.score,
+              sentimentLabel: it.label,
+            })),
+          )
+          .onConflictDoNothing({ target: newsItems.url });
+        newsStored += freshItems.length;
+      }
     }
     providers.google_rss = { status: "ok", detail: `${items.length} fetched` };
-  } catch (e) {
+  } else {
+    const e = newsRes.reason;
     const msg = e instanceof ProviderError ? e.message : "unexpected error";
     providers.google_rss = { status: "error", detail: msg };
     errors.push(`news: ${msg}`);
@@ -320,7 +462,7 @@ async function detectShift(symbol: string): Promise<void> {
   const already = await getMeta<{ date: string }>(alertedKey);
   if (already && already.date === latest.date) return;
 
-  const stock = getStock(symbol);
+  const stock = await resolveStockDynamic(symbol);
   const kind = delta > 0 ? "SHIFT_UP" : "SHIFT_DOWN";
   const fmt = (n: number) => `${n >= 0 ? "+" : "−"}${Math.abs(n).toFixed(2)}`;
   const message = `${stock?.shortName ?? symbol}: sentiment swung ${fmt(delta)} (${fmt(
@@ -388,6 +530,7 @@ export interface OverviewRow {
 }
 
 export async function getOverview(): Promise<OverviewRow[]> {
+  await ensureDataFixes();
   const quotes = await db.select().from(quoteCache);
   const quoteMap = new Map(quotes.map((q) => [q.symbol, q]));
 
@@ -447,6 +590,58 @@ export async function getOverview(): Promise<OverviewRow[]> {
   });
 }
 
+/** Resolve minimal overview rows for dynamic (non-curated) watchlist symbols. */
+export async function getWatchlistExtras(symbols: string[]): Promise<OverviewRow[]> {
+  const curatedSet = new Set(CURATED_STOCKS.map((s) => s.symbol));
+  const extraSymbols = symbols.filter((s) => !curatedSet.has(s));
+  if (extraSymbols.length === 0) return [];
+
+  const quotes = await db.select().from(quoteCache).where(inArray(quoteCache.symbol, extraSymbols));
+  const quoteMap = new Map(quotes.map((q) => [q.symbol, q]));
+
+  const cutoffDay14 = istDayKey(new Date(Date.now() - 14 * 86400000));
+  const snaps = await db
+    .select()
+    .from(sentimentSnapshots)
+    .where(and(inArray(sentimentSnapshots.symbol, extraSymbols), gte(sentimentSnapshots.date, cutoffDay14)))
+    .orderBy(sentimentSnapshots.date);
+
+  const latestSnap = new Map<string, (typeof snaps)[number]>();
+  for (const s of snaps) latestSnap.set(s.symbol, s);
+
+  const now = Date.now();
+  const staleThreshold = 35 * 60 * 1000;
+  const results = await Promise.all(
+    extraSymbols.map(async (sym) => {
+      const stock = await resolveStockDynamic(sym);
+      const q = quoteMap.get(sym);
+      const snap = latestSnap.get(sym);
+      const age = q?.fetchedAt ? now - new Date(q.fetchedAt).getTime() : Infinity;
+      const ticker = stock?.ticker ?? sym.replace(/\.(NS|BO)$/, "");
+      return {
+        symbol: sym,
+        ticker,
+        name: stock?.name ?? ticker,
+        shortName: stock?.shortName ?? ticker,
+        sector: stock?.sector ?? (sym.endsWith(".BO") ? "BSE" : "NSE"),
+        price: q?.price ?? null,
+        changePercent: q?.changePercent ?? null,
+        currency: q?.currency ?? "INR",
+        marketTime: q?.marketTime?.toISOString() ?? null,
+        quoteFetchedAt: q?.fetchedAt?.toISOString() ?? null,
+        quoteProvider: q?.provider ?? null,
+        sentiment: snap
+          ? { score: snap.score, articleCount: snap.articleCount, date: snap.date, label: labelFor(snap.score) }
+          : null,
+        weekScore: null,
+        newsCount14d: 0,
+        stale: age > staleThreshold,
+      };
+    }),
+  );
+  return results;
+}
+
 export interface StockDetail {
   quote: typeof quoteCache.$inferSelect | null;
   bars: Array<{ date: string; close: number; open: number | null; high: number | null; low: number | null; volume: number | null }>;
@@ -464,9 +659,11 @@ export interface StockDetail {
   }>;
   diag: StockDiag | null;
   stale: boolean;
+  needsRefresh: boolean;
 }
 
 export async function getStockDetail(rawSymbol: string): Promise<StockDetail> {
+  await ensureDataFixes();
   const stock = await resolveStockDynamic(rawSymbol);
   const symbol = stock?.symbol ?? rawSymbol;
   const [q] = await db.select().from(quoteCache).where(eq(quoteCache.symbol, symbol)).limit(1);
@@ -522,10 +719,14 @@ export async function getStockDetail(rawSymbol: string): Promise<StockDetail> {
     stale:
       !q?.fetchedAt ||
       Date.now() - new Date(q.fetchedAt).getTime() > 35 * 60 * 1000,
+    needsRefresh:
+      !q?.fetchedAt ||
+      Date.now() - new Date(q.fetchedAt).getTime() > REFRESH_COOLDOWN_MS,
   };
 }
 
 export async function getRecentAlerts(limit = 12) {
+  await ensureDataFixes();
   const rows = await db.select().from(alertEvents).orderBy(desc(alertEvents.createdAt)).limit(limit);
   return rows.map((r) => ({
     id: r.id,
@@ -572,6 +773,7 @@ export interface AccuracyReport {
  * data" honestly until enough real pairs accumulate.
  */
 export async function getAccuracy(): Promise<AccuracyReport> {
+  await ensureDataFixes();
   const windowDays = 90;
   const cutoffDay = istDayKey(new Date(Date.now() - windowDays * 86400000));
   const snaps = await db
@@ -657,7 +859,7 @@ export async function getAccuracy(): Promise<AccuracyReport> {
     minPairsToPublish,
     perSymbol: Array.from(perSymbolMap.entries()).map(([symbol, v]) => ({
       symbol,
-      ticker: getStock(symbol)?.ticker ?? symbol,
+      ticker: getStock(symbol)?.ticker ?? symbol.replace(/\.(NS|BO)$/, ""),
       pairs: v.pairs,
       hits: v.hits,
       rate: v.pairs >= 3 ? v.hits / v.pairs : null,
@@ -707,6 +909,7 @@ export interface JobReport {
  * runs) because per-symbol cooldowns in Postgres act as a distributed lock.
  */
 export async function runScheduledRefresh(opts: { batchSize?: number } = {}): Promise<JobReport> {
+  await ensureDataFixes();
   const startedAt = new Date();
   const batchSize = opts.batchSize ?? 50;
   const errors: Array<{ symbol: string; error: string }> = [];
@@ -732,8 +935,36 @@ export async function runScheduledRefresh(opts: { batchSize?: number } = {}): Pr
     });
   }
 
-  const targets = Array.from(symbols).slice(0, batchSize);
-  log.info("scheduled-refresh", `starting run for ${targets.length} stocks`);
+  // 3. Load cooldowns in one query so we filter stale stocks first and sort
+  //    stalest-first (never getting stuck on the first N fresh symbols).
+  const now = startedAt.getTime();
+  const cooldownMap = new Map<string, number>();
+  try {
+    const cooldownRows = await db
+      .select({ key: meta.key, value: meta.value })
+      .from(meta)
+      .where(sql`${meta.key} LIKE 'cooldown:%'`);
+    for (const row of cooldownRows) {
+      const sym = row.key.replace("cooldown:", "");
+      const at = (row.value as { at?: number } | null)?.at;
+      if (sym && typeof at === "number") cooldownMap.set(sym, at);
+    }
+  } catch {
+    /* ignore — refreshStock will still check per-symbol cooldown */
+  }
+
+  const staleCandidates: Array<{ sym: string; at: number }> = [];
+  for (const sym of symbols) {
+    const at = cooldownMap.get(sym) ?? 0;
+    if (at && now - at < REFRESH_COOLDOWN_MS) {
+      skipped.push(`${sym} (cooldown)`);
+    } else {
+      staleCandidates.push({ sym, at });
+    }
+  }
+  staleCandidates.sort((a, b) => a.at - b.at);
+  const targets = staleCandidates.slice(0, batchSize).map((x) => x.sym);
+  log.info("scheduled-refresh", `starting run for ${targets.length} stale stocks (${skipped.length} on cooldown)`);
 
   // Sequential execution to respect free-tier rate limits.
   for (const sym of targets) {

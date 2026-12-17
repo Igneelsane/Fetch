@@ -29,32 +29,49 @@ export default function StockSearch() {
   }, []);
 
   useEffect(() => {
-    if (!query.trim()) {
-      setResults([]);
-      setLoading(false);
-      return;
-    }
+    const trimmed = query.trim();
+    if (!trimmed) return;
 
-    setLoading(true);
+    const controller = new AbortController();
     const timer = setTimeout(async () => {
       try {
-        const res = await fetch(`/api/search?q=${encodeURIComponent(query)}`);
+        const res = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}`, {
+          signal: controller.signal,
+        });
         if (res.ok) {
           const data = await res.json();
           setResults(data.results || []);
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
         setResults([]);
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     }, 300);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [query]);
+
+  function handleQueryChange(next: string) {
+    setQuery(next);
+    if (!next.trim()) {
+      setResults([]);
+      setLoading(false);
+      setOpen(false);
+    } else {
+      setLoading(true);
+      setOpen(true);
+    }
+  }
 
   function handleSelect(symbol: string) {
     setQuery("");
+    setResults([]);
+    setLoading(false);
     setOpen(false);
     router.push(`/stock/${encodeURIComponent(symbol)}`);
   }
@@ -72,21 +89,16 @@ export default function StockSearch() {
         <input
           type="text"
           value={query}
-          onChange={(e) => {
-            setQuery(e.target.value);
-            setOpen(true);
-          }}
+          onChange={(e) => handleQueryChange(e.target.value)}
           onFocus={() => setOpen(true)}
-          placeholder="Search any Indian stock..."
-          className="w-full border border-ash/40 bg-paper/10 py-1 pl-8 pr-3 font-mono text-[11px] text-paper placeholder-ash/70 transition-colors focus:border-paper focus:bg-paper/20 focus:outline-none"
+          placeholder="Search NSE/BSE..."
+          className="w-full border border-ash/40 bg-paper/10 py-1 pl-8 pr-6 font-mono text-[11px] text-paper placeholder-ash/70 transition-colors focus:border-paper focus:bg-paper/20 focus:outline-none"
         />
         {query && (
           <button
             type="button"
-            onClick={() => {
-              setQuery("");
-              setOpen(false);
-            }}
+            onClick={() => handleQueryChange("")}
+            aria-label="Clear search"
             className="absolute right-2 text-xs text-ash hover:text-paper"
           >
             ✕

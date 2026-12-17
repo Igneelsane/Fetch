@@ -17,7 +17,11 @@ export default function Footer() {
           <ul className="space-y-2 normal-case tracking-normal">
             <li>Prices — Yahoo Finance chart API (NSE)</li>
             <li>Headlines — Google News RSS (India edition)</li>
-            <li>Scoring — published finance lexicon (see methodology)</li>
+            <li>
+              <Link href="/accuracy" className="underline underline-offset-4 hover:text-ink">
+                Scoring — published finance lexicon (accuracy ledger)
+              </Link>
+            </li>
           </ul>
         </div>
 

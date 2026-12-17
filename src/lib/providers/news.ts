@@ -30,6 +30,58 @@ export interface RawNewsItem {
   label: "bullish" | "bearish" | "neutral";
 }
 
+const BLOCKED_HOSTS = [
+  "facebook.com",
+  "instagram.com",
+  "twitter.com",
+  "x.com",
+  "youtube.com",
+  "youtu.be",
+  "reddit.com",
+  "t.me",
+  "linkedin.com",
+  "threads.net",
+  "quora.com",
+];
+
+const BLOCKED_SOURCE_NAMES = new Set([
+  "facebook",
+  "instagram",
+  "twitter",
+  "x",
+  "youtube",
+  "reddit",
+  "telegram",
+  "linkedin",
+  "threads",
+  "quora",
+]);
+
+/** Canonical title key for deduplicating syndicated / re-wrapped RSS headlines. */
+export function normalizeHeadlineKey(title: string): string {
+  const withoutPublisher = title.replace(/\s[-–—|]\s[^-–—|]{2,45}$/, "");
+  return withoutPublisher
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function isBlockedNewsSource(source: string, linkUrl?: string, sourceUrl?: string): boolean {
+  const normalizedSource = source.trim().toLowerCase();
+  if (BLOCKED_SOURCE_NAMES.has(normalizedSource)) return true;
+  for (const candidate of [linkUrl, sourceUrl]) {
+    if (!candidate) continue;
+    try {
+      const host = new URL(candidate).hostname.toLowerCase();
+      if (BLOCKED_HOSTS.some((b) => host === b || host.endsWith(`.${b}`))) return true;
+    } catch {
+      /* ignore invalid URL */
+    }
+  }
+  return false;
+}
+
 function stripHtml(html: string): string {
   return html
     .replace(/<[^>]+>/g, " ")
@@ -119,10 +171,15 @@ export async function fetchGoogleNews(stock: CuratedStock): Promise<RawNewsItem[
     const title = typeof it.title === "string" ? it.title : "";
     const link = typeof it.link === "string" ? it.link : "";
     const pub = it.pubDate ? new Date(it.pubDate) : new Date(NaN);
+    const srcObj = typeof it.source === "object" && it.source !== null
+      ? (it.source as { "#text"?: string; "@_url"?: string })
+      : undefined;
     const src =
       typeof it.source === "string"
         ? it.source
-        : (it.source as { "#text"?: string } | undefined)?.["#text"] ?? "Google News";
+        : srcObj?.["#text"] ?? "Google News";
+    if (isBlockedNewsSource(src, link, srcObj?.["@_url"])) continue;
+
     let excerpt = it.description ? stripHtml(it.description) : "";
     if (excerpt && title && excerpt.toLowerCase().startsWith(title.toLowerCase().slice(0, 40))) {
       excerpt = "";
@@ -137,6 +194,16 @@ export async function fetchGoogleNews(stock: CuratedStock): Promise<RawNewsItem[
     if (item) out.push(item);
   }
 
-  log.debug("google_rss", `fetched ${out.length} items for ${stock.symbol}`);
-  return out;
+  // Deduplicate identical/syndicated headlines within the feed
+  const seenKeys = new Set<string>();
+  const deduped: RawNewsItem[] = [];
+  for (const item of out) {
+    const key = normalizeHeadlineKey(item.title);
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    deduped.push(item);
+  }
+
+  log.debug("google_rss", `fetched ${deduped.length} items for ${stock.symbol}`);
+  return deduped;
 }

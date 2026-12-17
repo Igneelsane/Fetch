@@ -206,15 +206,17 @@ export default function OverlayChart({ bars, snapshots }: { bars: Bar[]; snapsho
 
       {/* Main SVG Plot */}
       <div className="relative overflow-hidden border border-ink bg-paper">
-        {/* Hover Readout Box */}
-        <div className="pointer-events-none absolute left-3 top-3 z-10 border border-ink bg-paper/95 px-3 py-2 font-mono text-[11px] leading-relaxed tracking-wide shadow-sm">
+        {/* Readout Strip (sits above SVG so it never overlaps Y-axis ticks) */}
+        <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-1 border-b border-mist bg-smoke/40 px-3 py-2 font-mono text-[11px] tracking-wide">
           {hoverDate && hoverBar ? (
-            <div className="flex flex-col gap-0.5">
-              <span className="font-semibold uppercase text-ash">{fmtDay(hoverDate)}</span>
-              <span className="tabular font-semibold text-ink">
-                Close: ₹{hoverBar.close.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-              </span>
-              <span className="tabular text-graphite flex items-center gap-1.5">
+            <>
+              <div className="flex items-center gap-3">
+                <span className="font-semibold uppercase text-ash">{fmtDay(hoverDate)}</span>
+                <span className="tabular font-semibold text-ink">
+                  Close: ₹{hoverBar.close.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </span>
+              </div>
+              <span className="tabular flex items-center gap-1.5 text-graphite">
                 Sentiment:{" "}
                 {hoverSnap ? (
                   <>
@@ -229,7 +231,7 @@ export default function OverlayChart({ bars, snapshots }: { bars: Bar[]; snapsho
                   <span className="text-ash">No headlines on this date</span>
                 )}
               </span>
-            </div>
+            </>
           ) : (
             <span className="uppercase text-ash">Hover chart for values</span>
           )}

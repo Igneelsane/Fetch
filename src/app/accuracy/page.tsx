@@ -180,7 +180,7 @@ export default async function AccuracyPage() {
                   return (
                     <tr key={`${p.symbol}-${p.date}-${i}`} className="border-b border-mist last:border-b-0 hover:bg-smoke">
                       <td className="px-4 py-2.5 font-mono text-[12px] text-graphite">{fmtDateIST(p.date)}</td>
-                      <td className="px-4 py-2.5 font-mono text-[12px] font-semibold">{p.symbol.replace(".NS", "")}</td>
+                      <td className="px-4 py-2.5 font-mono text-[12px] font-semibold">{p.symbol.replace(/\.(NS|BO)$/, "")}</td>
                       <td className="tabular px-4 py-2.5 font-mono text-[12px]">
                         <span className="inline-flex items-center gap-1.5">
                           <SentimentGlyph label={p.score > 0.12 ? "bullish" : p.score < -0.12 ? "bearish" : "neutral"} className="h-2 w-2" />

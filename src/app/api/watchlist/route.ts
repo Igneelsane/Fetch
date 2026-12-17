@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { isSupportedSymbol } from "@/lib/stocks";
+import { getStock, isSupportedSymbol } from "@/lib/stocks";
+import { resolveStockDynamic } from "@/lib/market";
 import { addToWatchlist, getWatchlist, removeFromWatchlist } from "@/lib/watchlist";
 import { ensureSessionId } from "@/lib/session";
 import { clientKey, rateLimit } from "@/lib/rate-limit";
@@ -10,7 +11,7 @@ export const dynamic = "force-dynamic";
 const bodySchema = z.object({
   symbol: z
     .string()
-    .max(20)
+    .max(25)
     .regex(/^[A-Z0-9.&-]+$/i)
     .refine((s) => isSupportedSymbol(s.toUpperCase()), { message: "unsupported symbol" }),
 });
@@ -42,8 +43,12 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Unsupported symbol." }, { status: 400 });
   }
   try {
+    const resolved = await resolveStockDynamic(parsed.data.symbol.toUpperCase());
+    if (!resolved) {
+      return NextResponse.json({ error: "Unsupported symbol." }, { status: 400 });
+    }
     const sessionId = await ensureSessionId();
-    await addToWatchlist(sessionId, parsed.data.symbol.toUpperCase());
+    await addToWatchlist(sessionId, resolved.symbol);
     const symbols = await getWatchlist(sessionId);
     return NextResponse.json({ symbols });
   } catch (e) {
@@ -68,8 +73,10 @@ export async function DELETE(req: NextRequest) {
     return NextResponse.json({ error: "Unsupported symbol." }, { status: 400 });
   }
   try {
+    const raw = parsed.data.symbol.toUpperCase();
+    const canonical = getStock(raw)?.symbol ?? raw;
     const sessionId = await ensureSessionId();
-    await removeFromWatchlist(sessionId, parsed.data.symbol.toUpperCase());
+    await removeFromWatchlist(sessionId, canonical);
     const symbols = await getWatchlist(sessionId);
     return NextResponse.json({ symbols });
   } catch (e) {

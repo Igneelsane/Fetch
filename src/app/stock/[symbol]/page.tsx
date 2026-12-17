@@ -1,7 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getStock } from "@/lib/stocks";
 import { getStockDetail, refreshStock, resolveStockDynamic } from "@/lib/market";
 import { readSessionId } from "@/lib/session";
 import { getWatchlist } from "@/lib/watchlist";
@@ -18,31 +17,27 @@ import EmptyState from "@/components/EmptyState";
 
 export const dynamic = "force-dynamic";
 
-const STALE_MS = 30 * 60 * 1000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 type Params = { params: Promise<{ symbol: string }> };
 
 export async function generateMetadata({ params }: Params): Promise<Metadata> {
-  const symbol = (await params).symbol.toUpperCase();
+  const symbol = decodeURIComponent((await params).symbol).toUpperCase();
   const stock = await resolveStockDynamic(symbol);
   return { title: stock ? `${stock.shortName} (${stock.ticker}) sentiment` : "Stock" };
 }
 
 export default async function StockPage({ params }: Params) {
-  const rawSymbol = (await params).symbol.toUpperCase();
+  const rawSymbol = decodeURIComponent((await params).symbol).toUpperCase();
   const stock = await resolveStockDynamic(rawSymbol);
   if (!stock) notFound();
 
-  let detail = await getStockDetail(rawSymbol);
+  let detail = await getStockDetail(stock.symbol);
 
   // Stale or never fetched → do a real fetch now
-  const quoteAge = detail.quote
-    ? Date.now() - new Date(detail.quote.fetchedAt).getTime()
-    : Infinity;
-  if (quoteAge > STALE_MS) {
-    await Promise.race([refreshStock(rawSymbol), sleep(12000)]);
-    detail = await getStockDetail(rawSymbol);
+  if (detail.needsRefresh) {
+    await Promise.race([refreshStock(stock.symbol), sleep(12000)]);
+    detail = await getStockDetail(stock.symbol);
   }
 
   const sessionId = await readSessionId();
@@ -80,7 +75,7 @@ export default async function StockPage({ params }: Params) {
           </div>
           <p className="mt-1 text-sm text-graphite">{stock.name}</p>
         </div>
-        <div className="flex flex-col items-end gap-2">
+        <div className="flex flex-col items-start gap-2 sm:items-end">
           <RefreshButton symbol={stock.symbol} />
           <p className="font-mono text-[10px] uppercase tracking-[0.15em] text-ash">
             {q ? `prices fetched ${relTime(q.fetchedAt)}` : "never fetched — hit refresh"}

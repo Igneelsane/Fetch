@@ -99,12 +99,13 @@ async function fetchSingleYahoo(
   const q = result.indicators?.quote?.[0] ?? {};
   const meta = result.meta ?? {};
 
-  const bars: PriceBar[] = [];
+  const byDate = new Map<string, PriceBar>();
   for (let i = 0; i < ts.length; i++) {
     const close = num(q.close?.[i]);
     if (close == null) continue;
-    bars.push({
-      date: istDayKey(new Date(ts[i] * 1000)),
+    const date = istDayKey(new Date(ts[i] * 1000));
+    byDate.set(date, {
+      date,
       open: num(q.open?.[i]),
       high: num(q.high?.[i]),
       low: num(q.low?.[i]),
@@ -112,15 +113,31 @@ async function fetchSingleYahoo(
       volume: num(q.volume?.[i]),
     });
   }
+  const bars = Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
   if (bars.length === 0) {
     log.warn("yahoo", `no usable bars for ${sym}`);
     throw new ProviderError("yahoo", "no usable bars");
   }
 
+  const marketTime =
+    typeof meta.regularMarketTime === "number"
+      ? new Date(meta.regularMarketTime * 1000)
+      : null;
   const price = num(meta.regularMarketPrice) ?? bars[bars.length - 1].close;
+  const marketDay = marketTime ? istDayKey(marketTime) : null;
+  const lastBar = bars[bars.length - 1];
+  const barPreviousClose =
+    marketDay && lastBar.date < marketDay
+      ? lastBar.close
+      : bars.length >= 2
+        ? bars[bars.length - 2].close
+        : null;
+  // Never fall back to meta.chartPreviousClose: on multi-month ranges Yahoo sets
+  // it to the close before the start of the chart window (e.g. 3 months ago).
   const previousClose =
-    num(meta.chartPreviousClose) ??
-    (bars.length >= 2 ? bars[bars.length - 2].close : null);
+    num(meta.regularMarketPreviousClose) ??
+    num(meta.previousClose) ??
+    barPreviousClose;
   const change = previousClose != null ? price - previousClose : null;
   const changePercent =
     previousClose != null && previousClose !== 0
@@ -140,10 +157,7 @@ async function fetchSingleYahoo(
       change,
       changePercent,
       currency: typeof meta.currency === "string" ? meta.currency : "INR",
-      marketTime:
-        typeof meta.regularMarketTime === "number"
-          ? new Date(meta.regularMarketTime * 1000)
-          : null,
+      marketTime,
       longName: typeof meta.longName === "string" ? meta.longName : undefined,
       shortName: typeof meta.shortName === "string" ? meta.shortName : undefined,
     },

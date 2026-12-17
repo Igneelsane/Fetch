@@ -14,7 +14,7 @@ let lastRunAt = 0;
 let running = false;
 
 const MIN_INTERVAL_MS = 10 * 60 * 1000;
-const ROUNDS = 4; // 4 symbols per round → covers the whole 15-stock universe
+const ROUNDS = 6; // 4 symbols per round → covers all curated + dynamic stocks
 
 export default function AutoRefresh({ stale }: { stale: boolean }) {
   const router = useRouter();
