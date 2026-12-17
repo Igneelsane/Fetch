@@ -1,5 +1,7 @@
 # FETCH — The Market Mood, Quantified
 
+**Live site:** [stock-sentiment-fetch.vercel.app](https://stock-sentiment-fetch.vercel.app/)
+
 FETCH is a stock news & sentiment aggregator for Indian equities. It pulls
 **real** financial headlines and **real** price data for NSE/BSE stocks and
 distills them into one honest, visual sentiment signal — helping retail
