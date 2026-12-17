@@ -24,6 +24,10 @@ function isBondOrFundCode(symbol: string): boolean {
   return /^(0[AP]|ISIN[0-9]|MF)/i.test(symbol);
 }
 
+function isValidIndianEquitySymbol(symbol: string): boolean {
+  return /^[A-Z0-9&\-]{1,20}\.(NS|BO)$/i.test(symbol);
+}
+
 function relevanceScore(q: string, ticker: string, name: string): number {
   const ql = q.toLowerCase().trim();
   const tl = ticker.toLowerCase();
@@ -64,14 +68,24 @@ export async function GET(req: NextRequest) {
         { headers: { "User-Agent": UA, Accept: "application/json" } },
         { maxAttempts: 2, initialDelayMs: 300, perAttemptTimeoutMs: 8000 },
       );
-      const json = (await res.json()) as { quotes?: Array<any> };
+      const json = (await res.json()) as {
+        quotes?: Array<{
+          symbol?: string;
+          exchange?: string;
+          quoteType?: string;
+          shortname?: string;
+          longname?: string;
+        }>;
+      };
       for (const quote of json.quotes ?? []) {
         if (!quote.symbol) continue;
-        const sym = quote.symbol;
+        const sym = quote.symbol.toUpperCase();
         if (isBondOrFundCode(sym)) continue;
-        const isNSE = sym.endsWith(".NS") || quote.exchange === "NSI";
-        const isBSE = sym.endsWith(".BO") || quote.exchange === "BSE";
-        if (!isNSE && !isBSE) continue;
+        // Only surface individual NSE/BSE equities — exclude ETFs, indices (^NSEI),
+        // mutual funds, and non-.NS/.BO symbols that cannot be resolved on /stock/[symbol].
+        if (String(quote.quoteType ?? "").toUpperCase() !== "EQUITY") continue;
+        if (!isValidIndianEquitySymbol(sym)) continue;
+        const isNSE = sym.endsWith(".NS");
         const ticker = sym.replace(/\.(NS|BO)$/, "");
         yahooResults.push({
           symbol: sym,

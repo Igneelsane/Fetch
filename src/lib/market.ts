@@ -81,6 +81,7 @@ export async function getDiag(symbol: string): Promise<StockDiag | null> {
 }
 
 const DATA_FIX_KEY = "migration:v2_sentiment_and_quotes";
+const QUOTE_FIX_KEY = "migration:v3_quote_deltas";
 let dataFixDone = false;
 let dataFixPromise: Promise<void> | null = null;
 
@@ -91,8 +92,12 @@ let dataFixPromise: Promise<void> | null = null;
 async function ensureDataFixes(): Promise<void> {
   if (dataFixDone) return;
   if (!dataFixPromise) {
-    dataFixPromise = runDataFixesOnce().catch((e) => {
-      log.error("migration", "v2 data fix failed", {
+    dataFixPromise = (async () => {
+      await runDataFixesOnce();
+      await runQuoteDeltaFixOnce();
+      dataFixDone = true;
+    })().catch((e) => {
+      log.error("migration", "data fix failed", {
         error: e instanceof Error ? e.message : String(e),
       });
       dataFixPromise = null;
@@ -101,10 +106,50 @@ async function ensureDataFixes(): Promise<void> {
   await dataFixPromise;
 }
 
+async function runQuoteDeltaFixOnce(): Promise<void> {
+  const existing = await getMeta<{ appliedAt: string }>(QUOTE_FIX_KEY);
+  if (existing) return;
+
+  const quotes = await db.select().from(quoteCache);
+  let fixed = 0;
+
+  for (const q of quotes) {
+    const bars = await db
+      .select({ date: priceBars.date, close: priceBars.close })
+      .from(priceBars)
+      .where(eq(priceBars.symbol, q.symbol))
+      .orderBy(desc(priceBars.date))
+      .limit(2);
+
+    if (bars.length === 0) continue;
+    const marketDay = q.marketTime ? istDayKey(q.marketTime) : null;
+    const prevBar = marketDay && bars[0].date < marketDay ? bars[0] : bars[1];
+    if (!prevBar || prevBar.close <= 0) continue;
+
+    if (q.previousClose == null || Math.abs(q.previousClose - prevBar.close) > 1e-4) {
+      const change = q.price - prevBar.close;
+      const changePercent = (change / prevBar.close) * 100;
+      await db
+        .update(quoteCache)
+        .set({
+          previousClose: prevBar.close,
+          change,
+          changePercent,
+        })
+        .where(eq(quoteCache.symbol, q.symbol));
+      fixed++;
+    }
+  }
+
+  await setMeta(QUOTE_FIX_KEY, {
+    appliedAt: new Date().toISOString(),
+    fixedQuotes: fixed,
+  });
+}
+
 async function runDataFixesOnce(): Promise<void> {
   const existing = await getMeta<{ appliedAt: string }>(DATA_FIX_KEY);
   if (existing) {
-    dataFixDone = true;
     return;
   }
 
@@ -175,7 +220,6 @@ async function runDataFixesOnce(): Promise<void> {
     deletedNews: deleteIds.length,
     rescoredNews: updates.length,
   });
-  dataFixDone = true;
 }
 
 /* ---------------------------------- refresh ---------------------------------- */
